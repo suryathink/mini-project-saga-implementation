@@ -1,5 +1,5 @@
 {
-  "name": "notifaction-service",
+  "name": "notification-service",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
