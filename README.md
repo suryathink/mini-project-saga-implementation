@@ -1,78 +1,276 @@
 # Mini Project with Saga Implementation
 
-A ticket-booking backend split into three microservices that coordinate through RabbitMQ using the **choreography-based Saga pattern**. Each service does its local work and publishes an event; on failure, compensating events roll the booking back instead of relying on a distributed transaction.
+A small ticket-booking backend that shows how to use the **Saga pattern** to keep data consistent across several microservices, without one big database transaction.
 
-## Services
+If you have never heard of a "saga" before, start at [The problem](#the-problem). Every term is explained along the way, and there is a [glossary](#glossary) at the end.
 
-| Service | Port | Responsibility |
+---
+
+## Table of contents
+
+1. [The problem](#the-problem)
+2. [The solution: the Saga pattern](#the-solution-the-saga-pattern)
+3. [How this project is built](#how-this-project-is-built)
+4. [What happens when you book a ticket](#what-happens-when-you-book-a-ticket)
+5. [What happens when something fails](#what-happens-when-something-fails)
+6. [The life of a ticket](#the-life-of-a-ticket)
+7. [The message queues](#the-message-queues)
+8. [Run it on your machine](#run-it-on-your-machine)
+9. [Try it out](#try-it-out)
+10. [Project structure](#project-structure)
+11. [Known limitations and next steps](#known-limitations-and-next-steps)
+12. [Glossary](#glossary)
+
+---
+
+## The problem
+
+Booking a ticket takes three steps:
+
+1. **Reserve a seat**
+2. **Take the payment**
+3. **Send a confirmation** to the customer
+
+In one app with one database you would wrap these in a single transaction: either all three happen, or none do.
+
+In a **microservices** system each step belongs to a different service, and each service has its own data. No single transaction covers all three. So what happens if the seat is reserved but the payment fails? You'd have a seat held for someone who never paid.
+
+```mermaid
+flowchart LR
+    A["Seat reserved"] --> B{"Payment"}
+    B -- "succeeds" --> C["All good"]
+    B -- "fails" --> D["Seat is stuck as reserved<br/>but nobody paid"]
+    style D fill:#ffe0e0,stroke:#d33
+```
+
+## The solution: the Saga pattern
+
+A **saga** splits one big operation into a chain of small local steps. Each step:
+
+- does its own work and saves it in its own service, then
+- sends a message so the next service starts its step.
+
+If a step fails, the saga does **not** try to "un-commit" anything. Instead it runs **compensating actions**: new steps that undo the earlier ones. For example, *"cancel the reservation"* undoes *"reserve the seat"*.
+
+> **Real-life analogy:** You book a flight, then a hotel, then a rental car. The car company has no cars left. Nobody rewinds time. You *cancel* the hotel and *cancel* the flight. Those cancellations are compensating actions.
+
+There are two ways to coordinate a saga:
+
+| Style | How it works | Used here? |
 | --- | --- | --- |
-| `booking-service` | 3000 | HTTP API. Creates a `PENDING` ticket in MongoDB, starts the saga, and finalizes the ticket as `CONFIRMED` or `CANCELLED`. |
-| `payments-service` | 3001 | Consumes payment requests, processes the payment, and either forwards to notification or triggers compensation. |
-| `notification-service` | 3002 | Sends the booking notification and reports success, or triggers compensation if sending fails. |
+| **Orchestration** | A central "conductor" service tells each service what to do. | No |
+| **Choreography** | No central boss. Each service listens for events and reacts on its own. | **Yes** |
 
-Stack: Node.js, TypeScript, [Hono](https://hono.dev), RabbitMQ (`amqplib`), MongoDB (`mongoose`).
+This project uses **choreography**. The services talk only through message queues in **RabbitMQ**.
 
-## Saga flow
+## How this project is built
 
-```
-                    POST /book/:id
-                          │
-                          ▼
-                 ┌─────────────────┐   ticket saved as PENDING
-                 │ booking-service │
-                 └────────┬────────┘
-                          │ paymentQueue
-                          ▼
-                 ┌──────────────────┐
-                 │ payments-service │
-                 └───┬──────────┬───┘
-         payment OK  │          │  payment failed
-   notificationQueue │          │  booking.compensationQueue ──► ticket CANCELLED
-                     ▼
-            ┌──────────────────────┐
-            │ notification-service │
-            └───┬──────────────┬───┘
-     sent OK    │              │  send failed
- book.successQueue             │  payments.compensationQueue
-        │                      ▼
-        ▼               payments-service (refund)
- ticket CONFIRMED              │ booking.compensationQueue
-                               ▼
-                        ticket CANCELLED
+There are three small services, a message broker, and a database.
+
+```mermaid
+flowchart LR
+    User(["User / client"])
+
+    subgraph Services
+        B["Booking service<br/>port 3000"]
+        P["Payments service<br/>port 3001"]
+        N["Notification service<br/>port 3002"]
+    end
+
+    MQ[["RabbitMQ<br/>message broker"]]
+    DB[("MongoDB<br/>tickets")]
+
+    User -- "HTTP requests" --> B
+    B <--> DB
+    B <--> MQ
+    P <--> MQ
+    N <--> MQ
 ```
 
-### Queues
+| Service | Port | What it does |
+| --- | --- | --- |
+| **Booking service** | 3000 | The only service with an HTTP API. It saves tickets in MongoDB, starts the saga, and sets the final ticket status. |
+| **Payments service** | 3001 | Takes the payment. On success it hands over to notifications; on failure it starts the undo chain. |
+| **Notification service** | 3002 | Sends the confirmation (simulated). On success it tells booking the saga is done; on failure it asks payments to refund. |
 
-| Queue | Producer | Consumer | Meaning |
+**Tech stack:** Node.js, TypeScript, [Hono](https://hono.dev) (web framework), RabbitMQ via `amqplib`, MongoDB via `mongoose`.
+
+**Why a message broker?** The services never call each other directly. They drop messages into named queues, and whoever is listening picks them up. If a service is down for a moment, its messages wait in the queue instead of being lost.
+
+## What happens when you book a ticket
+
+This is the **happy path**: everything works.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Booking service
+    participant DB as MongoDB
+    participant P as Payments service
+    participant N as Notification service
+
+    U->>B: POST /book/123
+    B->>DB: Save ticket as PENDING
+    B-->>U: 202 Accepted (booking started)
+    B->>P: paymentQueue
+    Note over P: Payment succeeds
+    P->>N: notificationQueue
+    Note over N: Confirmation sent
+    N->>B: book.successQueue
+    B->>DB: Update ticket to CONFIRMED
+    U->>B: GET /book-status/123
+    B-->>U: status CONFIRMED
+```
+
+Note step 3: the user gets an answer **immediately** (`202 Accepted`) while the rest happens in the background. That's why there is a separate endpoint to check the status later.
+
+## What happens when something fails
+
+### Case 1: the payment fails
+
+The seat was already reserved, so the saga has to undo it.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Booking service
+    participant DB as MongoDB
+    participant P as Payments service
+
+    U->>B: POST /book/123
+    B->>DB: Save ticket as PENDING
+    B-->>U: 202 Accepted
+    B->>P: paymentQueue
+    Note over P: Payment fails
+    P->>B: booking.compensationQueue
+    B->>DB: Update ticket to CANCELLED
+```
+
+### Case 2: the payment works, but the notification fails
+
+Now **two** steps must be undone: first refund the payment, then cancel the ticket. Compensations run in **reverse order**.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Booking service
+    participant DB as MongoDB
+    participant P as Payments service
+    participant N as Notification service
+
+    B->>P: paymentQueue
+    Note over P: Payment succeeds
+    P->>N: notificationQueue
+    Note over N: Sending fails
+    N->>P: payments.compensationQueue
+    Note over P: Refund the payment
+    P->>B: booking.compensationQueue
+    B->>DB: Update ticket to CANCELLED
+```
+
+### All paths at a glance
+
+```mermaid
+flowchart TD
+    Start(["POST /book/:id"]) --> Reserve["Booking: save ticket as PENDING"]
+    Reserve --> Pay{"Payments:<br/>payment OK?"}
+    Pay -- "yes" --> Notify{"Notification:<br/>sent OK?"}
+    Pay -- "no" --> Cancel["Booking: ticket CANCELLED"]
+    Notify -- "yes" --> Confirm["Booking: ticket CONFIRMED"]
+    Notify -- "no" --> Refund["Payments: refund"]
+    Refund --> Cancel
+
+    style Confirm fill:#e0ffe0,stroke:#2a2
+    style Cancel fill:#ffe0e0,stroke:#d33
+    style Refund fill:#fff4d6,stroke:#c90
+```
+
+## The life of a ticket
+
+A ticket always starts as `PENDING` and ends in exactly one final state.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: booking created
+    PENDING --> CONFIRMED: payment and notification succeeded
+    PENDING --> CANCELLED: payment or notification failed
+    CONFIRMED --> [*]
+    CANCELLED --> [*]
+```
+
+## The message queues
+
+Each arrow in the diagrams above is a message in a RabbitMQ queue. Queues are declared `durable` and messages are sent as `persistent`, so they survive a RabbitMQ restart.
+
+| Queue | Sent by | Read by | Meaning |
 | --- | --- | --- | --- |
-| `paymentQueue` | booking | payments | Charge for a new booking |
-| `notificationQueue` | payments | notification | Payment succeeded, notify the user |
-| `book.successQueue` | notification | booking | Saga complete, confirm the ticket |
-| `payments.compensationQueue` | notification | payments | Undo the payment (refund) |
-| `booking.compensationQueue` | payments | booking | Undo the booking (cancel the ticket) |
+| `paymentQueue` | Booking | Payments | "Please charge for this booking." |
+| `notificationQueue` | Payments | Notification | "Payment done, please notify the customer." |
+| `book.successQueue` | Notification | Booking | "Everything worked, confirm the ticket." |
+| `payments.compensationQueue` | Notification | Payments | "Undo the payment (refund)." |
+| `booking.compensationQueue` | Payments | Booking | "Undo the booking (cancel the ticket)." |
 
-## Running locally
+Every message carries the same small payload:
 
-Prerequisites: Node.js 18+, MongoDB on `localhost:27017`, RabbitMQ on `localhost:5672`.
+```json
+{ "id": "123", "name": "Surya", "status": "PENDING" }
+```
 
-Start the infrastructure with Docker if you don't have it installed:
+## Run it on your machine
+
+### 1. Install the prerequisites
+
+- [Node.js](https://nodejs.org) **22.9 or newer** (needed for the optional `.env` loading)
+- **MongoDB** on `localhost:27017`
+- **RabbitMQ** on `localhost:5672`
+
+The easiest way to get MongoDB and RabbitMQ is [Docker](https://www.docker.com):
 
 ```bash
 docker run -d --name mongo -p 27017:27017 mongo
 docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3-management
 ```
 
-Start `booking-service` first (it declares most of the queues), then `payments-service`, then `notification-service`, each in its own terminal:
+The second command also starts the RabbitMQ web dashboard at <http://localhost:15672> (login `guest` / `guest`), where you can watch messages move through the queues.
+
+### 2. Choose whether payments succeed
+
+The payment is simulated. You control the result with the `PAYMENT_SUCCESS` setting in `payments-service`:
+
+| `PAYMENT_SUCCESS` | Result |
+| --- | --- |
+| `true` | Payment succeeds, ticket ends up `CONFIRMED` |
+| not set, or anything else | Payment fails, ticket ends up `CANCELLED` |
 
 ```bash
+cd payments-service
+cp .env.example .env      # this file sets PAYMENT_SUCCESS=true
+```
+
+You can also set it for one run only: `PAYMENT_SUCCESS=true npm run dev` (on Windows PowerShell: `$env:PAYMENT_SUCCESS="true"; npm run dev`).
+
+### 3. Start the services
+
+Open **three terminals** and start them **in this order**, because each one creates queues that the next one listens to:
+
+```bash
+# Terminal 1
 cd booking-service && npm install && npm run dev
+
+# Terminal 2
 cd payments-service && npm install && npm run dev
+
+# Terminal 3
 cd notification-service && npm install && npm run dev
 ```
 
-## API
+Each terminal should print `Connected to RabbitMQ` and `Server is running on http://localhost:<port>`.
 
-**Create a booking**
+## Try it out
+
+**Book a ticket** with booking ID `123`:
 
 ```bash
 curl -X POST http://localhost:3000/book/123 \
@@ -80,22 +278,83 @@ curl -X POST http://localhost:3000/book/123 \
   -d '{"name": "Surya"}'
 ```
 
-Returns `202 Accepted`. The booking is processed asynchronously.
+Response (`202 Accepted`):
 
-**Check booking status**
+```json
+{
+  "message": "Booking initiated",
+  "bookingDetails": { "id": "123", "name": "Surya", "status": "PENDING" }
+}
+```
+
+**Check the status** a moment later:
 
 ```bash
 curl http://localhost:3000/book-status/123
 ```
 
-Returns `{ "bookingId": "123", "status": "PENDING" | "CONFIRMED" | "CANCELLED" }`.
+```json
+{ "bookingId": "123", "status": "CONFIRMED" }
+```
 
-## Notes
+With `PAYMENT_SUCCESS=true` you'll see `CONFIRMED`. Without it, you'll see `CANCELLED`, and the terminal logs show the compensation running. An unknown booking ID returns `404`.
 
-- The payment outcome is simulated and controlled by the `PAYMENT_SUCCESS` environment variable in `payments-service`:
-  - `PAYMENT_SUCCESS=true`: payment succeeds and the booking ends up `CONFIRMED`.
-  - unset or any other value: payment fails, the compensation path runs, and the booking ends up `CANCELLED`.
+**What to watch in the logs** (happy path):
 
-  Set it in `payments-service/.env` (copy `.env.example`), which `npm run dev` and `npm start` load automatically, or pass it inline, e.g. `PAYMENT_SUCCESS=true npm run dev`.
-- Notification sending is simulated; plug in an email/SMS provider in `notification-service/src/index.ts`.
-- Possible next steps: dead-letter queues, retries with idempotency keys, and moving connection strings into environment variables.
+```
+booking       Booking created with ID: 123
+payments      Processing payment for booking ID: 123
+payments      Payment successful for booking ID: 123
+notification  Sending notification for booking ID: 123
+booking       Booking successful for booking ID: 123
+booking       Booking with ID: 123 has been confirmed
+```
+
+## Project structure
+
+```
+.
+├── booking-service/
+│   └── src/
+│       ├── index.ts                 HTTP API + listens for success/compensation
+│       ├── models/ticket.model.ts   Ticket schema (MongoDB)
+│       └── config/
+│           ├── db.config.ts         MongoDB connection
+│           └── rabitmq.config.ts    RabbitMQ connection + queue setup
+├── payments-service/
+│   ├── .env.example                 PAYMENT_SUCCESS setting
+│   └── src/
+│       ├── index.ts                 Payment + refund logic
+│       └── config/rabitmq.config.ts
+└── notification-service/
+    └── src/
+        ├── index.ts                 Notification logic
+        └── config/rabitmq.config.ts
+```
+
+## Known limitations and next steps
+
+This is a learning project, so some production concerns are left out on purpose:
+
+- **Simulated work:** payments and notifications don't call real providers.
+- **No dead-letter queue:** a message that keeps failing isn't moved aside for inspection.
+- **No retries or idempotency:** if a message is delivered twice, it is processed twice.
+- **Hard-coded connections:** MongoDB and RabbitMQ addresses are fixed to `localhost` instead of coming from environment variables.
+
+Good next steps: add a dead-letter queue, make each handler idempotent, read connection strings from `.env`, and add a `docker-compose.yml` to start everything with one command.
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| **Microservice** | A small, independent service that owns one part of the system and its own data. |
+| **Transaction** | A group of database changes that either all happen or none happen. |
+| **Saga** | A sequence of local transactions across services, with compensating actions to undo them if a later step fails. |
+| **Compensating action** | A step that reverses an earlier step, like a refund reverses a payment. |
+| **Choreography** | Saga style where services react to each other's events, with no central coordinator. |
+| **Orchestration** | Saga style where one central service tells the others what to do. |
+| **Message broker** | Software (here RabbitMQ) that receives messages from one service and delivers them to another. |
+| **Queue** | A named line of messages waiting to be processed, first in first out. |
+| **Durable / persistent** | Settings that make queues and messages survive a broker restart. |
+| **Ack (acknowledge)** | A service telling RabbitMQ "I've handled this message, you can delete it." |
+| **202 Accepted** | HTTP status meaning "request received, still being processed." |
