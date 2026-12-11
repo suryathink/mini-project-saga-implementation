@@ -12,7 +12,8 @@ connectToRabbitMQ()
         console.log(`Processing payment for booking ID: ${paymentDetails.id}`);
 
         //simulate payment process or db query
-        const paymentSuccess = false; // This would be determined by your payment logic
+        // Simulated outcome: set PAYMENT_SUCCESS=true to take the success path
+        const paymentSuccess = process.env.PAYMENT_SUCCESS === "true";
 
         if (paymentSuccess) {
           console.log(

@@ -92,6 +92,10 @@ Returns `{ "bookingId": "123", "status": "PENDING" | "CONFIRMED" | "CANCELLED" }
 
 ## Notes
 
-- Payment outcome is simulated in `payments-service/src/index.ts` (`paymentSuccess`). It is currently `false`, so every booking exercises the compensation path and ends up `CANCELLED`. Set it to `true` to see the success path end in `CONFIRMED`.
+- The payment outcome is simulated and controlled by the `PAYMENT_SUCCESS` environment variable in `payments-service`:
+  - `PAYMENT_SUCCESS=true`: payment succeeds and the booking ends up `CONFIRMED`.
+  - unset or any other value: payment fails, the compensation path runs, and the booking ends up `CANCELLED`.
+
+  Set it in `payments-service/.env` (copy `.env.example`), which `npm run dev` and `npm start` load automatically, or pass it inline, e.g. `PAYMENT_SUCCESS=true npm run dev`.
 - Notification sending is simulated; plug in an email/SMS provider in `notification-service/src/index.ts`.
 - Possible next steps: dead-letter queues, retries with idempotency keys, and moving connection strings into environment variables.
